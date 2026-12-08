@@ -1,93 +1,77 @@
-from anyio import sleep
-import cv2, pafy, os
-from cv2.gapi import video
-from pytube import YouTube
-from ultralytics import YOLO
-import matplotlib.pyplot as plt
+import os
+import cv2
 import numpy as np
-from operator import itemgetter
 from VideoProcessing.yolo_segmentation import YOLOSegmentation
-from VideoProcessing.functions import get_average_color, classify_bgr_color
 import supervision as sv
-from inference.models.utils import get_roboflow_model
 import json
 
 
 class VideoProcessing():
+    OFFSIDE_TOLERANCE_PX = 15
+    BLACK_REFEREE_MAX_VALUE = 80
+    KMEANS_FALLBACK_DISTANCE = 50
+    CLUSTER_COLORS = (
+        (255, 0, 0),      # Team 1
+        (255, 255, 255),  # Team 2
+        (0, 165, 255),    # Referee
+    )
+    TEAM_ACCENT_COLOR = (0, 255, 255)
+    INCONCLUSIVE_COLOR = (255, 0, 255)
+    BALL_COLOR = (0, 255, 0)
 
-    def read():
-    #     url   = "https://www.youtube.com/watch?v=3N7BkyuEBAw&ab_channel=HashtagUnited&t=6090s"
-    #     def is_video_downloaded(url):
-    #         return os.path.exists(f"FULL MATCH! - White Ensign vs Hashtag United [3N7BkyuEBAw].mp4")
-    #     if not is_video_downloaded(url):
-    #         video = yt_dlp.YoutubeDL().download(url)
-    #     else:
-    #         video = f"FULL MATCH! - White Ensign vs Hashtag United [3N7BkyuEBAw].mp4"
+    @staticmethod
+    def YOLO(
+        video=None,
+        start_frame=0,
+        frame_count=None,
+        output_dir=None,
+        show=True,
+        calibration_file="pitch_calibration.json",
+    ):
+        """Run the offside pipeline.
 
-        
+        With the defaults it behaves as before (live windows). With
+        ``show=False`` it runs headless, optionally saving the annotated frames
+        to ``output_dir``, and returns a list with per-frame statistics.
+        """
+        #video = video or f"eval_left.avi"
         video = f"FULL MATCH! - White Ensign vs Hashtag United [3N7BkyuEBAw].mp4"
-        capture = cv2.VideoCapture(video)
-        
-        backSub = cv2.createBackgroundSubtractorKNN() 
-        
-        capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        
-        while(capture.isOpened()):
-            check, frame = capture.read()
-            if check == True:
-                fgMask = backSub.apply(frame)
-                
-                kernel = np.ones((4,4),np.uint8)
-                opening = cv2.morphologyEx(fgMask, cv2.MORPH_OPEN, kernel)
-                
-                #opening = cv2.medianBlur(opening, 5)
-
-                colored = cv2.bitwise_and(frame, frame, mask = opening);
-                frame = cv2.resize(frame, (1080,720))
-                colored = cv2.resize(colored, (1080,720))
-                cv2.imshow('frame',frame)
-                cv2.imshow('FG Mask', colored)
-                cv2.waitKey(30)
-                            
-            else:
-                break
-
-        capture.release()
-        cv2.destroyAllWindows()
-    
-    
-    def YOLO():
-        video = f"hashtag_united_short.mp4"
-        #video = f"FULL MATCH! - White Ensign vs Hashtag United [3N7BkyuEBAw].mp4"
-        #video = f"vid.mov"
+        #video = video or f"hashtag_united_short.mp4"
         
         cap = cv2.VideoCapture(video)
+        frame_stats = []
+        if output_dir is not None:
+            os.makedirs(output_dir, exist_ok=True)
         
-        # # Set video start time to 17:54
-        # fps = cap.get(cv2.CAP_PROP_FPS)
-        # start_time_seconds = 17 * 60 + 54
-        # start_frame = int(start_time_seconds * fps)
-        # cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        # Set video start frame
+        if start_frame:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
 
-        MODEL_NAME = "yolo11l-seg.pt"
-        yolo_detector = YOLOSegmentation(device="cuda", conf_threshold=0.3)
+        CUSTOM_MODEL_PATH = "runs/detect/player_detection11/weights/best.pt"
+        CONF_THRESHOLD = 0.65
+        yolo_detector = YOLOSegmentation(
+            model_path=CUSTOM_MODEL_PATH,
+            device="cuda",
+            conf_threshold=CONF_THRESHOLD,
+        )
+        ball_detector = YOLOSegmentation(
+            model_path="yolo11l-seg.pt",
+            device="cuda",
+            conf_threshold=0.15,
+        )
         #YOLOSegmentation.download_soccernet_data(local_directory="dataset/SoccerNet", password="s0cc3rn3t")
-        model = YOLO(MODEL_NAME)
-        model.to('cuda')
-        CONF_THRESHOLD = 0.3
 
         # Get the first frame for pitch corner calibration
         ret, frame = cap.read()
         if not ret:
             print("Failed to read video.")
-            return
+            return frame_stats
 
         # Try to load saved calibration, otherwise manual calibration
-        calibration_file = "pitch_calibration.json"
         corners, use_enhanced = VideoProcessing.load_or_calibrate_corners(frame, calibration_file)
         if corners is None or len(corners) < 4:
             print("Calibration failed.")
-            return
+            return frame_stats
         print(f"Using pitch calibration: {len(corners)} points ({('Enhanced' if use_enhanced else 'Basic')} mode)")
         
         if use_enhanced and len(corners) == 8:
@@ -98,12 +82,16 @@ class VideoProcessing():
             pitch_points = [(0, 0), (800, 0), (800, 500), (0, 500)]
         
         # Define known team colors in HSV
-        
-        #team1_hsv = np.array([251, 157, 221])  # colors for vid.mov
-        #team2_hsv = np.array([13, 28, 103])
-        team1_hsv = np.array([45, 120, 170])    # colors for FULL MATCH! - White Ensign vs Hashtag United [3N7BkyuEBAw].mp4
+
+        # Colors for FULL MATCH! - White Ensign vs Hashtag United [3N7BkyuEBAw].mp4
+        team1_hsv = np.array([45, 120, 170])
         team2_hsv = np.array([90, 100, 140])
         referee_hsv = np.array([0, 30, 60])     # Black/dark colors for referee
+
+        # Colors for the eval_*.avi clips
+        #team1_hsv = np.array([73, 88, 98])
+        #team2_hsv = np.array([70, 70, 155])
+        #referee_hsv = np.array([20, 174, 135])
 
         # Initialize ByteTrack tracker for smooth player trajectories
         byte_tracker = sv.ByteTrack(
@@ -118,7 +106,7 @@ class VideoProcessing():
         
         # Camera motion estimation variables
         prev_gray = None
-        camera_motion_transform = np.eye(3, dtype=np.float32)  # Identity matrix initially
+        camera_to_current = np.eye(3, dtype=np.float32)
         
         # Feature detector for camera motion estimation (using ORB for speed)
         feature_detector = cv2.ORB_create(nfeatures=500)
@@ -126,8 +114,7 @@ class VideoProcessing():
         # Feature matcher
         bf_matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
 
-
-        p = 0
+        frame_number = 0
 
         while True:
             
@@ -136,9 +123,12 @@ class VideoProcessing():
             # if p == 330:
             #     cv2.waitKey(0)
             
-            if not ret:
+            if not ret or (frame_count is not None and frame_number >= frame_count):
                 break
+            frame_number += 1
             
+            frame_motion_transform = np.eye(3, dtype=np.float32)
+
             # Camera motion estimation
             curr_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             
@@ -164,7 +154,7 @@ class VideoProcessing():
                             dst_pts = np.float32([kp2[m.trainIdx].pt for m in good_matches]).reshape(-1, 1, 2)
                             
                             # Estimate affine transformation (camera motion)
-                            transform_matrix, inliers = cv2.estimateAffinePartial2D(
+                            transform_matrix, _ = cv2.estimateAffinePartial2D(
                                 src_pts, dst_pts, 
                                 method=cv2.RANSAC, 
                                 ransacReprojThreshold=3.0
@@ -172,15 +162,11 @@ class VideoProcessing():
                             
                             if transform_matrix is not None:
                                 # Convert 2x3 affine to 3x3 homogeneous
-                                camera_motion_transform = np.vstack([transform_matrix, [0, 0, 1]])
-                            else:
-                                camera_motion_transform = np.eye(3, dtype=np.float32)
-                        else:
-                            camera_motion_transform = np.eye(3, dtype=np.float32)
-                    else:
-                        camera_motion_transform = np.eye(3, dtype=np.float32)
-                else:
-                    camera_motion_transform = np.eye(3, dtype=np.float32)
+                                frame_motion_transform = np.vstack(
+                                    [transform_matrix, [0, 0, 1]]
+                                ).astype(np.float32)
+
+            camera_to_current = frame_motion_transform @ camera_to_current
             
             prev_gray = curr_gray.copy()
 
@@ -207,6 +193,7 @@ class VideoProcessing():
 
             detections = yolo_detector.detect_players_and_ball(frame)
             players = detections["players"]  # Only use this
+            balls = ball_detector.detect_players_and_ball(frame)["balls"]
             
             # Convert YOLO detections to supervision Detections format for ByteTrack
             if len(players) > 0:
@@ -221,23 +208,11 @@ class VideoProcessing():
                 )
                 # Comment until here to use generic YOLOv11 detections instead of custom model
                 
-                # Apply camera motion compensation to improve tracking during camera movement
-                # Transform detection boxes to account for camera motion between frames
-                if camera_motion_transform is not None and not np.allclose(camera_motion_transform, np.eye(3), atol=0.01):
-                    # Get the translation and scale from the transform
-                    tx = camera_motion_transform[0, 2]  # X translation
-                    ty = camera_motion_transform[1, 2]  # Y translation
-                    
-                    # Log significant camera motion
-                    if abs(tx) > 5 or abs(ty) > 5:
-                        print(f"Camera motion detected: dx={tx:.1f}, dy={ty:.1f}")
-                
                 # Update tracker with detections
                 tracked_detections = byte_tracker.update_with_detections(detections)
             else:
                 tracked_detections = sv.Detections.empty()
 
-            colors = []
             avg_hsvs = []
             player_centers = []
             track_ids = []
@@ -257,8 +232,6 @@ class VideoProcessing():
                 if roi.size == 0:
                     continue
                 hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-                avg_hue = np.mean(hsv_roi[:, :, 0])
-                colors.append([avg_hue])
                 avg_hsv = np.mean(hsv_roi.reshape(-1, 3), axis=0)
                 avg_hsvs.append(avg_hsv)
                 
@@ -266,26 +239,35 @@ class VideoProcessing():
                 player_centers.append(center)
                 track_ids.append(track_id)
 
-            offside_indices = set()
+            offside_assessments = {}
+            offside_lines = {}
+            pitch_to_image = None
             mapped_points = []
             final_labels = []
-            if len(colors) >= 2:
-                Z = np.float32(colors)
-                K = 3  # number of clusters (2 teams + referee)
-                criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0)
-                ret_km, label, center = cv2.kmeans(Z, K, None, criteria, 10, cv2.KMEANS_RANDOM_CENTERS)
-                cluster_colors = [(0, 255, 255), (255, 0, 255), (128, 128, 128)]  # cyan, magenta, gray for referee
+            cluster_colors = VideoProcessing.CLUSTER_COLORS
 
-                # Combine k-means and color-based assignment with referee detection
+            if avg_hsvs:
                 final_labels = VideoProcessing.color_based_team_assignment_with_referee(
-                    avg_hsvs, label.flatten(), team1_hsv, team2_hsv, referee_hsv, track_ids, threshold=15
+                    avg_hsvs,
+                    team1_hsv,
+                    team2_hsv,
+                    referee_hsv,
+                    track_ids,
                 )
 
                 # Homography: Map player centers to 2D pitch
                 if len(player_centers) > 0:
-                    H, status = cv2.findHomography(np.array(corners, dtype=np.float32), np.array(pitch_points, dtype=np.float32))
+                    current_corners = VideoProcessing.transform_corners(
+                        corners,
+                        camera_to_current,
+                    )
+                    H, _ = cv2.findHomography(
+                        current_corners,
+                        np.array(pitch_points, dtype=np.float32),
+                    )
                     pts = np.array(player_centers, dtype=np.float32).reshape(-1, 1, 2)
                     mapped = cv2.perspectiveTransform(pts, H)
+                    pitch_to_image = np.linalg.inv(H)
                     mapped_points = [tuple(map(int, pt[0])) for pt in mapped]
                     
                     pitch_width, pitch_height = 800, 500
@@ -296,77 +278,10 @@ class VideoProcessing():
                         y = max(0, min(pitch_height - 1, y))
                         display_positions.append((x, y))
                     
-                    # Offside detection using X-axis (horizontal pitch, X is goal-to-goal)
-                    # Center of pitch is at x = 400 (pitch_width / 2)
-                    center_x = pitch_width // 2
-                    
-                    team0_indices = [i for i, l in enumerate(final_labels) if l == 0]
-                    team1_indices = [i for i, l in enumerate(final_labels) if l == 1]
-                    
-                    if len(team0_indices) >= 1 and len(team1_indices) >= 2:
-                        # Get X positions for both teams (horizontal pitch)
-                        team0_x = [display_positions[i][0] for i in team0_indices]
-                        team1_x = [display_positions[i][0] for i in team1_indices]
-                        
-                        # Find defenders' positions (team 1)
-                        sorted_team1_x = sorted(team1_x)
-                        
-                        # Team 1's leftmost defender and second-leftmost (smallest X)
-                        leftmost_defender = sorted_team1_x[0]
-                        second_leftmost = sorted_team1_x[1] if len(sorted_team1_x) >= 2 else leftmost_defender
-                        
-                        # Team 1's rightmost defender and second-rightmost (largest X)
-                        rightmost_defender = sorted_team1_x[-1]
-                        second_rightmost = sorted_team1_x[-2] if len(sorted_team1_x) >= 2 else rightmost_defender
-                        
-                        # Determine team 1's defensive side (where their goal is)
-                        team1_avg_x = np.mean(team1_x)
-                        
-                        # Check each team 0 player for offside
-                        for i in team0_indices:
-                            player_x = display_positions[i][0]
-                            
-                            if team1_avg_x < center_x:
-                                # Team 1 is defending the left side (their goal is at left)
-                                # Team 0 is attacking left - offside if player is left of second defender
-                                if player_x < second_leftmost - 15 and player_x < center_x:
-                                    offside_indices.add(i)
-                            else:
-                                # Team 1 is defending the right side (their goal is at right)
-                                # Team 0 is attacking right - offside if player is right of second defender
-                                if player_x > second_rightmost + 15 and player_x > center_x:
-                                    offside_indices.add(i)
-                    
-                    if len(team1_indices) >= 1 and len(team0_indices) >= 2:
-                        # Get X positions for both teams (horizontal pitch)
-                        team0_x = [display_positions[i][0] for i in team0_indices]
-                        team1_x = [display_positions[i][0] for i in team1_indices]
-                        
-                        # Find defenders' positions (team 0)
-                        sorted_team0_x = sorted(team0_x)
-                        
-                        leftmost_defender = sorted_team0_x[0]
-                        second_leftmost = sorted_team0_x[1] if len(sorted_team0_x) >= 2 else leftmost_defender
-                        
-                        rightmost_defender = sorted_team0_x[-1]
-                        second_rightmost = sorted_team0_x[-2] if len(sorted_team0_x) >= 2 else rightmost_defender
-                        
-                        team0_avg_x = np.mean(team0_x)
-                        
-                        # Check each team 1 player for offside
-                        for i in team1_indices:
-                            player_x = display_positions[i][0]
-                            
-                            if team0_avg_x < center_x:
-                                # Team 0 is defending the left side
-                                # Team 1 is attacking left
-                                if player_x < second_leftmost - 15 and player_x < center_x:
-                                    offside_indices.add(i)
-                            else:
-                                # Team 0 is defending the right side
-                                # Team 1 is attacking right
-                                if player_x > second_rightmost + 15 and player_x > center_x:
-                                    offside_indices.add(i)
+                    offside_assessments = VideoProcessing.get_offside_assessments(
+                        display_positions,
+                        final_labels,
+                    )
 
             for i in range(len(track_ids)):
                 if i >= len(tracked_detections):
@@ -380,24 +295,70 @@ class VideoProcessing():
                     track_team_assignments[track_id] = cluster
                 else:
                     # Use stored team assignment for consistency (with some smoothing)
-                    stored_team = track_team_assignments[track_id]
                     if cluster != 2:  # Don't override with referee
                         track_team_assignments[track_id] = cluster
-                    cluster = track_team_assignments[track_id]
+                    if cluster != 2:
+                        cluster = track_team_assignments[track_id]
                 
-                # # Skip drawing for referees (cluster 2)
-                # if cluster == 2:
-                #     continue
-                
-                #If player is offside, use red, else use cluster color
-                if i in offside_indices:
-                    color = (0, 0, 255)  # Red for offside
-                    text = f"#{track_id} OFFSIDE"
+                assessment = offside_assessments.get(i)
+                if cluster == 2:
+                    color = cluster_colors[2]
+                    text = f"#{track_id} REFEREE"
+                    detail = None
+                elif assessment is not None and assessment["status"] in {"high", "low"}:
+                    color = (0, 0, 255)
+                    team_tag = "T1" if cluster == 0 else "T2"
+                    text = f"#{track_id} {team_tag} OFFSIDE"
+                    detail = f"distance past line: {assessment['margin_px']:.0f} px"
+                elif assessment is not None:
+                    color = VideoProcessing.INCONCLUSIVE_COLOR
+                    text = f"#{track_id} INCONCLUSIVE"
+                    detail = (
+                        f"line margin: {assessment['margin_px']:+.0f} px "
+                        #f"(tolerance +/-{VideoProcessing.OFFSIDE_TOLERANCE_PX} px)"
+                    )
                 else:
                     color = cluster_colors[cluster % len(cluster_colors)]
-                    text = f"#{track_id} T{cluster+1}"
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 4)
-                cv2.putText(frame, text, (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                    team_name = "TEAM 1 <-" if cluster == 0 else "TEAM 2 ->"
+                    text = f"#{track_id} {team_name}"
+                    detail = None
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                if cluster == 0:
+                    cv2.line(
+                        frame,
+                        (x1, y1),
+                        (x2, y1),
+                        VideoProcessing.TEAM_ACCENT_COLOR,
+                        1,
+                    )
+                label_y = max(y1 - 25, 20)
+                cv2.putText(frame, text, (x1, label_y), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+                if detail is not None:
+                    cv2.putText(
+                        frame,
+                        detail,
+                        (x1, label_y + 18),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.4,
+                        color,
+                        1,
+                    )
+
+            for ball in balls:
+                x1, y1, x2, y2 = map(int, ball["xyxy"])
+                ball_center = ((x1 + x2) // 2, (y1 + y2) // 2)
+                color = VideoProcessing.BALL_COLOR
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                cv2.circle(frame, ball_center, 4, color, -1)
+                cv2.putText(
+                    frame,
+                    f"Ball {ball['confidence']:.2f}",
+                    (x1, max(y1 - 10, 20)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    color,
+                    2,
+                )
 
             # Draw the 2D pitch and mapped player positions
             if len(mapped_points) > 0:
@@ -417,30 +378,168 @@ class VideoProcessing():
                 # Draw mapped player positions
                 for i, pt in enumerate(display_points):
                     cluster = final_labels[i] if final_labels else 0
-                    
-                    # Skip referees (cluster 2)
-                    if cluster == 2:
-                        continue
-                    
-                    if i in offside_indices:
+                    assessment = offside_assessments.get(i)
+                    if assessment is not None and assessment["status"] == "inconclusive":
+                        cv2.circle(
+                            pitch_img,
+                            pt,
+                            10,
+                            VideoProcessing.INCONCLUSIVE_COLOR,
+                            -1,
+                        )
+                    elif assessment is not None:
                         cv2.circle(pitch_img, pt, 10, (0, 0, 255), -1)  # Red for offside
                     else:
                         color = cluster_colors[cluster % len(cluster_colors)]
                         cv2.circle(pitch_img, pt, 10, color, -1)
+                        if cluster == 0:
+                            cv2.circle(pitch_img, pt, 4, VideoProcessing.TEAM_ACCENT_COLOR, -1)
 
-                cv2.imshow("2D Pitch", pitch_img)
+                if show:
+                    cv2.imshow("2D Pitch", pitch_img)
 
-            cv2.imshow("YOLOv11 Detection", frame)
-            key = cv2.waitKey(30)
-            if key == 27:
-                break
-            if key == ord('c'):
-                cv2.waitKey(0)  # Pause until next key press for debugging
+            team1_count = sum(1 for label in final_labels if label == 0)
+            team2_count = sum(1 for label in final_labels if label == 1)
+            referee_count = sum(1 for label in final_labels if label == 2)
+            offside_status = [a["status"] for a in offside_assessments.values()]
+            offside_count = sum(1 for status in offside_status if status in {"high", "low"})
+            inconclusive_count = offside_status.count("inconclusive")
+            frame_stats.append({
+                "video_frame": start_frame + frame_number - 1,
+                "detected_players": len(players),
+                "tracked_players": len(track_ids),
+                "team1": team1_count,
+                "team2": team2_count,
+                "referee": referee_count,
+                "offside": offside_count,
+                "offside_team1": sum(
+                    1 for i, a in offside_assessments.items()
+                    if a["status"] in {"high", "low"} and final_labels[i] == 0
+                ),
+                "offside_team2": sum(
+                    1 for i, a in offside_assessments.items()
+                    if a["status"] in {"high", "low"} and final_labels[i] == 1
+                ),
+                "inconclusive": inconclusive_count,
+            })
+
+            frame_label = f"Frame {frame_number}"
+            summary_label = (
+                f"Players: {len(track_ids)} (T1 {team1_count}, T2 {team2_count}, "
+                f"ref {referee_count}) | Offside: {offside_count} | "
+                f"Inconclusive: {inconclusive_count}"
+            )
+            cv2.putText(frame, summary_label, (15, 105), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(frame, summary_label, (15, 105), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(
+                frame,
+                frame_label,
+                (15, 35),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 0, 0),
+                4,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                frame,
+                frame_label,
+                (15, 35),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            if output_dir is not None:
+                cv2.imwrite(
+                    os.path.join(output_dir, f"frame_{start_frame + frame_number - 1:06d}.jpg"),
+                    frame,
+                    [cv2.IMWRITE_JPEG_QUALITY, 92],
+                )
+            if show:
+                scale = 0.8
+                display_frame = cv2.resize(frame, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                cv2.imshow("YOLOv11 Detection", display_frame)
+                key = cv2.waitKey(30)
+                if key == 27:
+                    break
+                if key == ord('c'):
+                    cv2.waitKey(0)  # Pause until next key press for debugging
             # Read next frame
             ret, frame = cap.read()
 
         cap.release()
-        cv2.destroyAllWindows()
+        if show:
+            cv2.destroyAllWindows()
+        return frame_stats
+
+    @staticmethod
+    def get_offside_lines(display_positions, team_labels):
+        lines = {}
+        for attacking_team in (0, 1):
+            defending_x = [
+                display_positions[i][0]
+                for i, label in enumerate(team_labels)
+                if label == 1 - attacking_team and i < len(display_positions)
+            ]
+            if len(defending_x) < 2:
+                continue
+
+            defending_x.sort()
+            if attacking_team == 0:
+                lines[attacking_team] = float(defending_x[1])
+            else:
+                lines[attacking_team] = float(defending_x[-2])
+        return lines
+
+    @staticmethod
+    def get_offside_assessments(display_positions, team_labels):
+        """Classify current-frame line margins using a heuristic pixel tolerance."""
+        assessments = {}
+        tolerance_px = VideoProcessing.OFFSIDE_TOLERANCE_PX
+        offside_lines = VideoProcessing.get_offside_lines(
+            display_positions,
+            team_labels,
+        )
+
+        for attacking_team, defender_line_x in offside_lines.items():
+            attacking_indices = [
+                i for i, label in enumerate(team_labels)
+                if label == attacking_team and i < len(display_positions)
+            ]
+            if not attacking_indices:
+                continue
+
+            for i in attacking_indices:
+                player_x = display_positions[i][0]
+                if attacking_team == 0:
+                    margin_px = defender_line_x - player_x
+                else:
+                    margin_px = player_x - defender_line_x
+
+                if abs(margin_px) <= tolerance_px:
+                    status = "inconclusive"
+                elif margin_px <= tolerance_px:
+                    continue
+                elif margin_px >= 2 * tolerance_px:
+                    status = "high"
+                else:
+                    status = "low"
+
+                assessments[i] = {
+                    "status": status,
+                    "margin_px": float(margin_px),
+                }
+
+        return assessments
+
+    @staticmethod
+    def transform_corners(corners, transform):
+        points = np.asarray(corners, dtype=np.float32).reshape(-1, 1, 2)
+        return cv2.perspectiveTransform(points, transform).reshape(-1, 2)
     
     @staticmethod
     def load_or_calibrate_corners(frame, calibration_file):
@@ -631,91 +730,126 @@ class VideoProcessing():
         ]
     
     @staticmethod
-    def color_based_team_assignment_with_referee(avg_hsvs, kmeans_labels, team1_hsv, team2_hsv, referee_hsv, track_ids=None, threshold=15):
+    def color_based_team_assignment_with_referee(
+        avg_hsvs,
+        team1_hsv,
+        team2_hsv,
+        referee_hsv,
+        track_ids=None,
+    ):
         """
-        Assigns players to teams or referee based on color similarity and k-means clustering.
+        Assigns players to team 1, team 2, or the orange referee.
 
         Args:
         - avg_hsvs: List of average HSV colors for each player.
-        - kmeans_labels: Result from k-means (0, 1, or 2 for each player).
-        - team1_hsv, team2_hsv: Known team colors in HSV.
-        - referee_hsv: Known referee color in HSV (typically black/dark).
+        - team1_hsv, team2_hsv, referee_hsv: Reference colors in HSV.
         - track_ids: List of tracker IDs for each player (for console output).
-        - threshold: Distance threshold to decide if a player is closer to one team color.
 
         Returns:
-        - List of final team assignments: 0=team1, 1=team2, 2=referee.
+        - List of team assignments: 0=team 1, 1=team 2, 2=referee.
         """
-        final_labels = []
+        team_indices = []
+        team_colors = []
+        final_labels = [None] * len(avg_hsvs)
+
         for i, player_hsv in enumerate(avg_hsvs):
-            # Distance to known team colors and referee
-            d1 = np.linalg.norm(player_hsv - team1_hsv)
-            d2 = np.linalg.norm(player_hsv - team2_hsv)
+            d_team1 = np.linalg.norm(player_hsv - team1_hsv)
+            d_team2 = np.linalg.norm(player_hsv - team2_hsv)
             d_ref = np.linalg.norm(player_hsv - referee_hsv)
-            
-            # Check for referee first (low saturation + low-mid value = black/dark clothing)
-            # Referees typically have very low saturation regardless of value
-            saturation = player_hsv[1]
-            value = player_hsv[2]
-            is_dark = saturation < 100 and value < 130
-            
-            # Strong referee indicator: very low saturation (grayscale/black)
-            is_very_dark = saturation < 60
-            
-            if is_very_dark:
-                # Very confident this is referee - prioritize even if distance isn't closest
-                assigned_label = 2  # Referee
-                assigned_to = "referee (very dark)"
-            elif is_dark and d_ref < max(d1, d2) * 0.8:  # If somewhat dark and closer to black than far from teams
-                assigned_label = 2  # Referee
-                assigned_to = "referee (dark)"
-            elif d1 < d2:
-                assigned_label = 0  # Team 1
-                assigned_to = "team 1"
-            else:
-                assigned_label = 1  # Team 2
-                assigned_to = "team 2"
 
-            # Debug: print HSV and distances (use track_id for consistent numbering with video)
+            hue, saturation, value = player_hsv
+            is_orange_referee = (
+                5 <= hue <= 25
+                and saturation >= 120
+                and value >= 80
+                and d_ref < min(d_team1, d_team2)
+            )
+            is_black_referee = (
+                value <= VideoProcessing.BLACK_REFEREE_MAX_VALUE
+                and d_ref < min(d_team1, d_team2)
+            )
+
+            if is_orange_referee or is_black_referee:
+                assigned_label = 2
+                assigned_to = "orange referee" if is_orange_referee else "black referee"
+            else:
+                team_indices.append(i)
+                team_colors.append(player_hsv)
+                continue
+
             display_id = track_ids[i] if track_ids is not None else i
-            print(f"Player #{display_id}: HSV={player_hsv}, Sat={saturation:.0f}, Val={value:.0f}, d1={d1:.1f}, d2={d2:.1f}, d_ref={d_ref:.1f} -> {assigned_to}")
+            print(
+                f"Player #{display_id}: HSV={player_hsv}, Sat={saturation:.0f}, "
+                f"Val={value:.0f}, team 1={d_team1:.1f}, "
+                f"team 2={d_team2:.1f}, referee={d_ref:.1f} -> {assigned_to}"
+            )
 
-            # Use color-based assignment if clear difference, otherwise use k-means
-            if is_very_dark or is_dark or abs(d1 - d2) > threshold:
-                final_labels.append(assigned_label)
-            else:
-                final_labels.append(kmeans_labels[i])
+            final_labels[i] = assigned_label
+
+        team_labels = VideoProcessing.color_based_team_assignment(
+            team_colors,
+            team1_hsv,
+            team2_hsv,
+        )
+        for index, label in zip(team_indices, team_labels):
+            final_labels[index] = label
+
+        for i, player_hsv in zip(team_indices, team_colors):
+            d_team1 = np.linalg.norm(player_hsv - team1_hsv)
+            d_team2 = np.linalg.norm(player_hsv - team2_hsv)
+            d_ref = np.linalg.norm(player_hsv - referee_hsv)
+            display_id = track_ids[i] if track_ids is not None else i
+            assigned_to = "team 1" if final_labels[i] == 0 else "team 2"
+            print(
+                f"Player #{display_id}: HSV={player_hsv}, team 1={d_team1:.1f}, "
+                f"team 2={d_team2:.1f}, referee={d_ref:.1f} -> {assigned_to}"
+            )
         return final_labels
     
     @staticmethod
-    def color_based_team_assignment(avg_hsvs, kmeans_labels, team1_hsv, team2_hsv, threshold=15):
-        """
-        Assigns players to teams based on color similarity and k-means clustering results.
+    def color_based_team_assignment(avg_hsvs, team1_hsv, team2_hsv):
+        """Use reference colors normally and k-means when they poorly fit the frame."""
+        if len(avg_hsvs) == 0:
+            return []
 
-        Args:
-        - avg_hsvs: List of average HSV colors for each player.
-        - kmeans_labels: Result from k-means (0 or 1 for each player).
-        - team1_hsv, team2_hsv: Known team colors in HSV.
-        - threshold: Distance threshold to decide if a player is closer to one team color.
+        colors = np.asarray(avg_hsvs, dtype=np.float32)
+        team1_hsv = np.asarray(team1_hsv, dtype=np.float32)
+        team2_hsv = np.asarray(team2_hsv, dtype=np.float32)
+        distances = np.stack(
+            (
+                np.linalg.norm(colors - team1_hsv, axis=1),
+                np.linalg.norm(colors - team2_hsv, axis=1),
+            ),
+            axis=1,
+        )
+        reference_labels = np.argmin(distances, axis=1)
 
-        Returns:
-        - List of final team assignments for each player.
-        """
-        final_labels = []
-        for i, player_hsv in enumerate(avg_hsvs):
-            # Distance to known team colors
-            d1 = np.linalg.norm(player_hsv - team1_hsv)
-            d2 = np.linalg.norm(player_hsv - team2_hsv)
-            color_label = 0 if d1 < d2 else 1
+        if len(colors) < 2 or np.all(np.min(distances, axis=1) <= VideoProcessing.KMEANS_FALLBACK_DISTANCE):
+            return reference_labels.tolist()
 
-            # Debug: print HSV and distances
-            print(f"Player {i}: avg_hsv={player_hsv}, d1={d1}, d2={d2}, assigned to {'team 1' if d1 < d2 else 'team 2'}")
-
-            if abs(d1 - d2) < threshold:
-                final_labels.append(kmeans_labels[i])
-            else:
-                final_labels.append(color_label)
-        return final_labels
+        criteria = (
+            cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
+            100,
+            0.2,
+        )
+        _, cluster_labels, centers = cv2.kmeans(
+            colors,
+            2,
+            None,
+            criteria,
+            10,
+            cv2.KMEANS_PP_CENTERS,
+        )
+        direct_cost = (
+            np.linalg.norm(centers[0] - team1_hsv)
+            + np.linalg.norm(centers[1] - team2_hsv)
+        )
+        swapped_cost = (
+            np.linalg.norm(centers[0] - team2_hsv)
+            + np.linalg.norm(centers[1] - team1_hsv)
+        )
+        cluster_to_team = np.array([0, 1] if direct_cost <= swapped_cost else [1, 0])
+        return cluster_to_team[cluster_labels.flatten()].tolist()
     
         
     def get_points_from_user(image, num_points=4, window_name="Select Points"):

@@ -3,6 +3,7 @@ import numpy as np
 import os
 import cv2
 import json
+import shutil
 from pathlib import Path
 from SoccerNet.Downloader import SoccerNetDownloader
 
@@ -63,7 +64,7 @@ class YOLOSegmentation:
         Returns a dictionary with keys: players, balls, and all_detections.
         """
         conf_threshold = conf_threshold if conf_threshold is not None else self.conf_threshold
-        results = self.model(frame)
+        results = self.model(frame, conf=conf_threshold, verbose=False)
         result = results[0]
 
         boxes = result.boxes
@@ -127,101 +128,91 @@ class YOLOSegmentation:
 
     @staticmethod
     def convert_soccernet_to_yolo(soccernet_dir: str = None, output_dir: str = "dataset/player_detection",
-                                  frame_width: int = 1280, frame_height: int = 720):
-        """
-        Convert SoccerNet MOT gt.txt files to YOLO txt format.
-        Extracts player bounding boxes and creates label files in YOLO format.
-        MOT format: frame_id, track_id, x, y, width, height, conf, class_id, visibility
-        YOLO format: class_id x_center y_center width height (all normalized 0-1)
-        """
+                                  frame_width: int = None, frame_height: int = None, frame_step: int = 5):
+        """Convert MOT gt.txt annotations to YOLO labels paired with real SoccerNet frames."""
         soccernet_dir = Path(soccernet_dir or YOLOSegmentation.DEFAULT_SOCCERNET_DIR)
         output_dir = Path(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        
         images_dir = output_dir / "images"
         labels_dir = output_dir / "labels"
         images_dir.mkdir(parents=True, exist_ok=True)
         labels_dir.mkdir(parents=True, exist_ok=True)
-        
+
         converted_count = 0
         total_boxes = 0
-        
-        # Find all gt.txt files in MOT format
         gt_files = list(soccernet_dir.rglob("gt/gt.txt"))
-        print(f"Found {len(gt_files)} annotation files (MOT format) in {soccernet_dir}")
-        
+        print(f"Found {len(gt_files)} MOT annotation files in {soccernet_dir}")
+
         for gt_file in gt_files:
+            match_dir = gt_file.parent.parent
+            match_name = match_dir.name
+            source_frames = match_dir / "img1"
+            if not source_frames.exists():
+                print(f"Missing real frames: {source_frames}")
+                continue
+
+            frame_boxes = {}
             try:
-                # Get the match directory
-                match_dir = gt_file.parent.parent
-                match_name = match_dir.name
-                print(f"Processing {match_name}...")
-                
-                # Read MOT gt.txt file
-                # Format: frame_id, track_id, x, y, width, height, conf, class_id, visibility
-                frame_boxes = {}  # frame_id -> list of boxes
-                
-                with open(gt_file, 'r') as f:
+                with open(gt_file, "r") as f:
                     for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        
-                        parts = line.split(',')
+                        parts = line.strip().split(",")
                         if len(parts) < 6:
                             continue
-                        
                         frame_id = int(parts[0])
-                        x = float(parts[2])
-                        y = float(parts[3])
-                        w = float(parts[4])
-                        h = float(parts[5])
-                        
-                        # Skip invalid boxes
+                        x, y, w, h = map(float, parts[2:6])
                         if w <= 0 or h <= 0:
                             continue
-                        
-                        # Convert from (x, y, width, height) to (x1, y1, x2, y2)
-                        x1, y1 = x, y
-                        x2, y2 = x + w, y + h
-                        
-                        # Clamp to frame boundaries
-                        x1 = max(0, min(x1, frame_width))
-                        x2 = max(0, min(x2, frame_width))
-                        y1 = max(0, min(y1, frame_height))
-                        y2 = max(0, min(y2, frame_height))
-                        
-                        # Skip if box is now invalid
-                        if x1 >= x2 or y1 >= y2:
-                            continue
-                        
-                        if frame_id not in frame_boxes:
-                            frame_boxes[frame_id] = []
-                        frame_boxes[frame_id].append((x1, y1, x2, y2))
-                
-                # Write label files
-                for frame_id in sorted(frame_boxes.keys()):
-                    label_filename = labels_dir / f"{match_name}_frame_{frame_id}.txt"
-                    
-                    with open(label_filename, 'w') as label_file:
+                        frame_boxes.setdefault(frame_id, []).append((x, y, x + w, y + h))
+
+                for frame_id in sorted(frame_boxes):
+                    if frame_id % frame_step != 0:
+                        continue
+
+                    source_image = source_frames / f"{frame_id:06d}.jpg"
+                    if not source_image.exists():
+                        continue
+
+                    frame = cv2.imread(str(source_image))
+                    if frame is None:
+                        continue
+                    actual_height, actual_width = frame.shape[:2]
+                    width = frame_width or actual_width
+                    height = frame_height or actual_height
+
+                    image_name = f"{match_name}_frame_{frame_id:06d}.jpg"
+                    label_name = f"{match_name}_frame_{frame_id:06d}.txt"
+                    shutil.copy2(source_image, images_dir / image_name)
+
+                    frame_has_boxes = False
+                    with open(labels_dir / label_name, "w") as label_file:
                         for x1, y1, x2, y2 in frame_boxes[frame_id]:
-                            # Convert to YOLO format: normalized center coordinates
-                            x_center = (x1 + x2) / 2.0 / frame_width
-                            y_center = (y1 + y2) / 2.0 / frame_height
-                            norm_width = (x2 - x1) / frame_width
-                            norm_height = (y2 - y1) / frame_height
-                            
-                            # Class 0 = player
-                            label_file.write(f"0 {x_center:.6f} {y_center:.6f} {norm_width:.6f} {norm_height:.6f}\n")
+                            x1 = max(0, min(x1, actual_width))
+                            x2 = max(0, min(x2, actual_width))
+                            y1 = max(0, min(y1, actual_height))
+                            y2 = max(0, min(y2, actual_height))
+                            if x1 >= x2 or y1 >= y2:
+                                continue
+
+                            x_center = ((x1 + x2) / 2.0) / actual_width
+                            y_center = ((y1 + y2) / 2.0) / actual_height
+                            norm_width = (x2 - x1) / actual_width
+                            norm_height = (y2 - y1) / actual_height
+                            label_file.write(
+                                f"0 {x_center:.6f} {y_center:.6f} "
+                                f"{norm_width:.6f} {norm_height:.6f}\n"
+                            )
                             total_boxes += 1
-                    
-                    converted_count += 1
-                
+                            frame_has_boxes = True
+
+                    if not frame_has_boxes:
+                        (labels_dir / label_name).unlink(missing_ok=True)
+                        (images_dir / image_name).unlink(missing_ok=True)
+                    else:
+                        converted_count += 1
+
             except Exception as e:
                 print(f"Error processing {gt_file}: {e}")
-                continue
-        
-        print(f"Converted {converted_count} frames with {total_boxes} player boxes to {output_dir}")
+
+        print(f"Converted {converted_count} real frames with {total_boxes} player boxes")
         return str(output_dir), converted_count, total_boxes
 
     @staticmethod
@@ -266,97 +257,54 @@ class YOLOSegmentation:
 
     @staticmethod
     def generate_synthetic_images(labels_dir: str, images_dir: str, width: int = 1280, height: int = 720):
-        """
-        Generate synthetic placeholder images for labels (when actual video frames not available).
-        Creates random images that match YOLO label format for training.
-        """
-        labels_path = Path(labels_dir)
-        images_path = Path(images_dir)
-        images_path.mkdir(parents=True, exist_ok=True)
-        
-        # Get all label files
-        label_files = list(labels_path.glob("*.txt"))
-        print(f"  Found {len(label_files)} label files in {labels_dir}")
-        
-        generated_count = 0
-        for label_file in label_files:
-            image_name = label_file.stem + '.jpg'
-            image_file = images_path / image_name
-            
-            # Generate a synthetic image (random noise as placeholder)
-            synthetic_img = np.random.randint(0, 256, (height, width, 3), dtype=np.uint8)
-            cv2.imwrite(str(image_file), synthetic_img)
-            generated_count += 1
-            
-            if generated_count % 100 == 0:
-                print(f"    Generated {generated_count} images...")
-        
-        print(f"Generated {generated_count} synthetic images in {images_dir}")
-        return generated_count
+        raise RuntimeError("Synthetic image generation is disabled. Prepare real SoccerNet frames instead.")
 
     @staticmethod
-    def create_training_dataset(converted_data_dir: str, output_dataset_dir: str = "dataset/yolo_player_dataset", 
-                               generate_images: bool = True):
-        """
-        Create YOLO dataset structure with train/val/test splits.
-        Organizes converted label files into proper YOLO directory structure.
-        Optionally generates synthetic images if actual frames are unavailable.
-        """
+    def create_training_dataset(converted_data_dir: str, output_dataset_dir: str = "dataset/yolo_player_dataset",
+                               generate_images: bool = False):
+        """Create train/val/test splits using real images paired with YOLO labels."""
         converted_dir = Path(converted_data_dir)
         output_dataset = Path(output_dataset_dir)
-        
-        print(f"Creating dataset structure at {output_dataset}...")
+
         for split in ["train", "val", "test"]:
-            (output_dataset / "images" / split).mkdir(parents=True, exist_ok=True)
-            (output_dataset / "labels" / split).mkdir(parents=True, exist_ok=True)
-        
-        # Get all label files from converted directory
-        all_labels = sorted(list((Path(converted_data_dir) / "labels").glob("*.txt")))
-        print(f"Found {len(all_labels)} total label files")
-        
-        if len(all_labels) == 0:
-            print("No label files found! Check if SoccerNet data was downloaded correctly.")
+            images_split = output_dataset / "images" / split
+            labels_split = output_dataset / "labels" / split
+            if images_split.exists():
+                shutil.rmtree(images_split)
+            if labels_split.exists():
+                shutil.rmtree(labels_split)
+            images_split.mkdir(parents=True, exist_ok=True)
+            labels_split.mkdir(parents=True, exist_ok=True)
+
+        for old_cache in (output_dataset / "labels").glob("*.cache"):
+            old_cache.unlink(missing_ok=True)
+
+        all_labels = sorted((converted_dir / "labels").glob("*.txt"))
+        all_images = {p.stem: p for p in (converted_dir / "images").glob("*.jpg")}
+        paired = [(label, all_images[label.stem]) for label in all_labels if label.stem in all_images]
+
+        print(f"Found {len(paired)} real image/label pairs")
+        if not paired:
+            print("No paired real frames found. Run frame conversion first.")
             return str(output_dataset)
-        
-        # Split into train/val/test (70% train, 15% val, 15% test)
-        total = len(all_labels)
-        train_count = int(0.7 * total)
+
+        total = len(paired)
+        train_count = int(0.70 * total)
         val_count = int(0.15 * total)
-        test_count = total - train_count - val_count
-        
-        print(f"Splitting data: {train_count} train, {val_count} val, {test_count} test")
-        
-        split_assignments = {}
-        for idx, label_file in enumerate(all_labels):
+
+        for idx, (label_file, image_file) in enumerate(paired):
             if idx < train_count:
                 split = "train"
             elif idx < train_count + val_count:
                 split = "val"
             else:
                 split = "test"
-            
-            split_assignments[label_file.name] = split
-            
-            # Copy label file
-            dest_label = output_dataset / "labels" / split / label_file.name
-            with open(label_file, 'r') as f:
-                content = f.read()
-            with open(dest_label, 'w') as f:
-                f.write(content)
-        
-        # Generate synthetic images if requested
-        if generate_images:
-            print("Generating synthetic images...")
-            for split in ["train", "val", "test"]:
-                labels_split_dir = output_dataset / "labels" / split
-                images_split_dir = output_dataset / "images" / split
-                print(f"\n[{split.upper()}]")
-                YOLOSegmentation.generate_synthetic_images(
-                    labels_dir=str(labels_split_dir),
-                    images_dir=str(images_split_dir)
-                )
-        
-        print(f"\nDataset structure created at {output_dataset}")
+
+            shutil.copy2(image_file, output_dataset / "images" / split / image_file.name)
+            shutil.copy2(label_file, output_dataset / "labels" / split / label_file.name)
+
+        print(f"Dataset splits: {train_count} train, {val_count} val, {total - train_count - val_count} test")
+        print(f"Dataset structure created at {output_dataset}")
         return str(output_dataset)
 
     @staticmethod
@@ -382,7 +330,8 @@ names: ['player']
     @staticmethod
     def train_on_soccernet(soccernet_dir: str = None, epochs: int = 50, batch_size: int = 8, 
                           device: str = "0", img_size: int = 416, use_test_data: bool = False,
-                          skip_preparation: bool = False, quick_mode: bool = False, model_size: str = "l"):
+                          skip_preparation: bool = False, quick_mode: bool = False, model_size: str = "l",
+                          resume_from: str = None):
         """
         Train a custom YOLO model on SoccerNet player detection data.
         
@@ -396,12 +345,13 @@ names: ['player']
             skip_preparation: If True, skip conversion and dataset creation (use existing dataset)
             quick_mode: If True, use smaller model and fewer epochs for fast training
             model_size: YOLO model size - 's' (small), 'm' (medium), 'l' (large) [default: l]
+            resume_from: Path to last.pt checkpoint, or None to start a new run
         
         Returns:
             Trained model path
         """
-        # Quick mode overrides for fast training
-        if quick_mode:
+        # Quick mode overrides for fast training. Resume restores the original run settings.
+        if quick_mode and not resume_from:
             epochs = 10
             batch_size = 16
             img_size = 320
@@ -441,19 +391,28 @@ names: ['player']
                 print("\nTroubleshooting:")
                 print("  1. Check that 'dataset/SoccerNet' directory exists")
                 print("  2. Check that it contains subdirectories like 'train', 'test', 'challenge'")
-                print("  3. Check that boundingbox_maskrcnn.json files exist in those directories")
+                print("  3. Check that gt/gt.txt and img1/*.jpg exist in each match folder")
                 print("\nTo use minimal test data instead: python yolo_segmentation.py test")
                 return None
             
             print(f"     Converted {frame_count} frames with {box_count} player boxes")
-            
-            # Step 2: Create training dataset structure
-            print("\n[2/4] Creating training dataset structure with synthetic images...")
+
+            # Step 2: Create training dataset structure using real frames
+            print("\n[2/4] Creating training dataset structure with real SoccerNet frames...")
             dataset_dir = YOLOSegmentation.create_training_dataset(
                 converted_data_dir=converted_dir,
                 output_dataset_dir="dataset/yolo_player_dataset",
-                generate_images=True
+                generate_images=False
             )
+
+        verification_samples, verification_errors = YOLOSegmentation.verify_dataset(
+            dataset_dir=dataset_dir,
+            sample_count=100,
+            output_dir="dataset/label_verification"
+        )
+        if verification_samples == 0:
+            print("ERROR: No valid image/label pairs found in the dataset.")
+            return None
         
         # Step 3 (or 1 if skipped prep): Create data.yaml
         step_num = "3/4" if not skip_preparation else "1/2"
@@ -469,25 +428,33 @@ names: ['player']
         print(f"     Model: yolo11{model_size}, Epochs: {epochs}, Batch: {batch_size}, Image size: {img_size}")
         print(f"     Device: {device}")
         
-        # Use detection model instead of segmentation (yolo11l-seg.pt)
-        model_name = f"yolo11{model_size}.pt"  # e.g., yolo11s.pt, yolo11m.pt, yolo11l.pt
-        model = YOLO(model_name)
-        
-        results = model.train(
-            data=data_yaml,
-            epochs=epochs,
-            imgsz=img_size,
-            batch=batch_size,
-            device=device,
-            patience=3 if quick_mode else 5,  # Early stopping if no improvement
-            save=True,
-            project="runs/detect",
-            name="player_detection",
-            pretrained=True,
-            optimizer='SGD',
-            hsv_h=0.015 if quick_mode else 0.015,  # Reduce augmentation in quick mode
-            mosaic=0.5 if quick_mode else 1.0  # Reduce mosaic augmentation
-        )
+        # Resume from a saved Ultralytics checkpoint, or start a new model.
+        if resume_from:
+            checkpoint_path = Path(resume_from)
+            if not checkpoint_path.exists():
+                print(f"ERROR: Resume checkpoint not found: {checkpoint_path}")
+                return None
+            print(f"Resuming training from: {checkpoint_path}")
+            model = YOLO(str(checkpoint_path))
+            results = model.train(resume=True)
+        else:
+            model_name = f"yolo11{model_size}.pt"  # e.g., yolo11s.pt, yolo11m.pt, yolo11l.pt
+            model = YOLO(model_name)
+            results = model.train(
+                data=data_yaml,
+                epochs=epochs,
+                imgsz=img_size,
+                batch=batch_size,
+                device=device,
+                patience=3 if quick_mode else 5,
+                save=True,
+                project="runs/detect",
+                name="player_detection",
+                pretrained=True,
+                optimizer="SGD",
+                hsv_h=0.015,
+                mosaic=0.5 if quick_mode else 1.0
+            )
         
         print("\nTraining completed!")
         print(f"Results saved to: {results.save_dir}")
@@ -498,6 +465,75 @@ names: ['player']
         print("="*70)
         
         return str(best_model_path)
+
+    @staticmethod
+    def resume_training(checkpoint_path: str = None):
+        """Resume an interrupted Ultralytics training run from a last.pt checkpoint."""
+        if checkpoint_path:
+            resolved_checkpoint = Path(checkpoint_path)
+        else:
+            checkpoints = list(Path("runs/detect").rglob("weights/last.pt"))
+            if not checkpoints:
+                print("ERROR: No last.pt checkpoint found under runs/detect")
+                return None
+            resolved_checkpoint = max(checkpoints, key=lambda path: path.stat().st_mtime)
+
+        print(f"Using checkpoint: {resolved_checkpoint}")
+        return YOLOSegmentation.train_on_soccernet(
+            skip_preparation=True,
+            resume_from=str(resolved_checkpoint)
+        )
+
+    @staticmethod
+    def verify_dataset(dataset_dir: str, sample_count: int = 100, output_dir: str = "dataset/label_verification"):
+        """Verify image/label pairs and save random samples with drawn bounding boxes."""
+        dataset_path = Path(dataset_dir)
+        output_path = Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+
+        pairs = []
+        for split in ("train", "val", "test"):
+            labels_dir = dataset_path / "labels" / split
+            images_dir = dataset_path / "images" / split
+            for label_file in labels_dir.glob("*.txt"):
+                image_file = images_dir / f"{label_file.stem}.jpg"
+                if image_file.exists():
+                    pairs.append((image_file, label_file))
+
+        if not pairs:
+            return 0, 0
+
+        import random
+        samples = random.sample(pairs, min(sample_count, len(pairs)))
+        empty_labels = 0
+        invalid_labels = 0
+
+        for index, (image_file, label_file) in enumerate(samples):
+            frame = cv2.imread(str(image_file))
+            if frame is None:
+                continue
+            height, width = frame.shape[:2]
+            lines = label_file.read_text().strip().splitlines()
+            if not lines:
+                empty_labels += 1
+
+            for line in lines:
+                values = line.split()
+                if len(values) != 5:
+                    invalid_labels += 1
+                    continue
+                _, x, y, w, h = map(float, values)
+                x1 = int((x - w / 2) * width)
+                y1 = int((y - h / 2) * height)
+                x2 = int((x + w / 2) * width)
+                y2 = int((y + h / 2) * height)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+            cv2.imwrite(str(output_path / f"verify_{index:04d}.jpg"), frame)
+
+        print(f"Verified {len(samples)} samples; empty={empty_labels}, invalid={invalid_labels}")
+        print(f"Visual verification images: {output_path}")
+        return len(samples), empty_labels + invalid_labels
 
 
 if __name__ == "__main__":
@@ -586,6 +622,15 @@ if __name__ == "__main__":
         )
         if best_model:
             print(f"\nTraining complete! Best model: {best_model}")
+
+    elif len(sys.argv) > 1 and sys.argv[1] == "resume":
+        checkpoint = sys.argv[2] if len(sys.argv) > 2 else None
+        print("YOLO Training Resume")
+        print("-" * 60)
+
+        best_model = YOLOSegmentation.resume_training(checkpoint)
+        if best_model:
+            print(f"\nResume complete! Best model: {best_model}")
         
     else:
         # Help
@@ -617,5 +662,11 @@ if __name__ == "__main__":
         print("    python yolo_segmentation.py train-existing 100 8 0")
         print("    or faster:")
         print("    python yolo_segmentation.py train-existing --quick")
+        print("\n  Resume interrupted training:")
+        print("    python yolo_segmentation.py resume")
+        print("    python yolo_segmentation.py resume <path-to-last.pt>")
+        print("\n  Resume training:")
+        print("    python yolo_segmentation.py resume")
+        print("    python yolo_segmentation.py resume <path-to-last.pt>")
         print("\nFor quick testing (no SoccerNet data needed):")
         print("  python yolo_segmentation.py test 5 8 0")
